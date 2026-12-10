@@ -23,18 +23,12 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { NormalizedOrderRow } from "@/lib/schwab-orders";
 import type { SnapshotPosition } from "@/lib/risk-live";
+import type { RealizedPosition } from "@/lib/types";
+import { sessionDate } from "@/lib/trading-day";
 
 type Snapshot = { captured_on: string; positions: SnapshotPosition[] };
 
-/** The New York calendar date of an instant, as YYYY-MM-DD. */
-export function nyDate(at: Date | string = new Date()): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/New_York",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(typeof at === "string" ? new Date(at) : at);
-}
+export { nyDate } from "@/lib/trading-day";
 
 /**
  * A sell that closes (part of) a long. A short sale or an option written to
@@ -117,8 +111,9 @@ function heldBefore(snapshots: Snapshot[], ticker: string, day: string): Snapsho
  * prior close and is skipped.
  */
 export async function closedTodayDayPnl(orders: NormalizedOrderRow[]): Promise<number> {
-  const today = nyDate();
-  const sells = orders.filter((o) => isFilled(o) && closesLong(o) && nyDate(o.timestamp) === today);
+  // By session, not calendar date: a sale at 10pm counts toward tomorrow.
+  const today = sessionDate();
+  const sells = orders.filter((o) => isFilled(o) && closesLong(o) && sessionDate(o.timestamp) === today);
   if (!sells.length) return 0;
 
   const snapshots = await loadSnapshots(10);
@@ -170,7 +165,7 @@ export async function syncRealizedGains(orders: NormalizedOrderRow[]): Promise<{
   }
 
   const rows = sells.flatMap((sell) => {
-    const day = nyDate(sell.timestamp);
+    const day = sessionDate(sell.timestamp);
     const prev = heldBefore(snapshots, sell.ticker, day);
     let costBasis: number | null = null;
     let multiplier = multiplierForAssetType(sell.assetType);
@@ -207,4 +202,63 @@ export async function syncRealizedGains(orders: NormalizedOrderRow[]): Promise<{
   const { error } = await admin.from("realized_gains").upsert(rows, { onConflict: "order_id" });
   if (error) throw new Error(`realized_gains upsert failed: ${error.message}`);
   return { upserted: rows.length };
+}
+
+/** One row of `realized_gains`, as read back. */
+export type RealizedGainRow = {
+  ticker: string;
+  shares_sold: number | string;
+  fill_price: number | string;
+  cost_basis: number | string;
+  multiplier?: number | string | null;
+  gain_loss?: number | string | null;
+  filled_at: string;
+};
+
+/**
+ * Recorded sales rolled up by name, biggest gain first: what each closed or
+ * trimmed position made. A name sold in several pieces is one row, its sale
+ * price and cost averaged over the units sold.
+ */
+export function realizedByTicker(rows: RealizedGainRow[]): RealizedPosition[] {
+  const byTicker = new Map<string, RealizedPosition>();
+  for (const r of rows) {
+    const shares = Number(r.shares_sold);
+    const mult = Number(r.multiplier ?? 1) || 1;
+    if (!(shares > 0)) continue;
+    const proceeds = shares * Number(r.fill_price) * mult;
+    const cost = shares * Number(r.cost_basis) * mult;
+    const gain = r.gain_loss != null && Number.isFinite(Number(r.gain_loss)) ? Number(r.gain_loss) : proceeds - cost;
+    const key = r.ticker.toUpperCase();
+    const agg = byTicker.get(key) ?? {
+      ticker: key,
+      sharesSold: 0,
+      proceeds: 0,
+      costBasis: 0,
+      realizedPnl: 0,
+      realizedPnlPct: 0,
+      avgSalePrice: 0,
+      avgCost: 0,
+      sales: 0,
+      lastSoldAt: r.filled_at,
+    };
+    agg.sharesSold += shares;
+    agg.proceeds += proceeds;
+    agg.costBasis += cost;
+    agg.realizedPnl += gain;
+    // Quoted per unit, as the order ticket shows it, not in dollars.
+    agg.avgSalePrice += shares * Number(r.fill_price);
+    agg.avgCost += shares * Number(r.cost_basis);
+    agg.sales += 1;
+    if (r.filled_at > agg.lastSoldAt) agg.lastSoldAt = r.filled_at;
+    byTicker.set(key, agg);
+  }
+  return [...byTicker.values()]
+    .map((a) => ({
+      ...a,
+      avgSalePrice: a.avgSalePrice / a.sharesSold,
+      avgCost: a.avgCost / a.sharesSold,
+      realizedPnlPct: a.costBasis > 0 ? (a.realizedPnl / a.costBasis) * 100 : 0,
+    }))
+    .sort((a, b) => b.realizedPnl - a.realizedPnl);
 }

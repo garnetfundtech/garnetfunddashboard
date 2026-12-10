@@ -375,7 +375,9 @@ export async function getAccountTransactions(
 // ── Market Data API ──────────────────────────────────────────────────────────
 
 export async function getQuotes(accessToken: string, symbols: string[]) {
-  const params = new URLSearchParams({ symbols: symbols.join(","), fields: "quote,fundamental" });
+  // `regular` carries the last regular-session price, which is the close
+  // the overnight session's move runs from; see referenceClose.
+  const params = new URLSearchParams({ symbols: symbols.join(","), fields: "quote,fundamental,regular" });
   const response = await fetch(`${SCHWAB_MARKET_BASE}/quotes?${params}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
     next: { revalidate: 30 },
@@ -402,6 +404,13 @@ export type SchwabQuoteResponse = {
     bidPrice?: number;
     askPrice?: number;
     mark?: number;
+  };
+  /** The regular session alone, without pre-market, after-hours or overnight trades. */
+  regular?: {
+    regularMarketLastPrice?: number;
+    regularMarketNetChange?: number;
+    regularMarketPercentChange?: number;
+    regularMarketTradeTime?: number;
   };
   fundamental?: {
     peRatio?: number;
@@ -547,15 +556,18 @@ export async function getMarketMovers(
   return (Array.isArray(data) ? data : data?.screeners ?? []) as SchwabMover[];
 }
 
-export async function getMarketHours(accessToken: string) {
+/** Session hours for a New York date (YYYY-MM-DD); today's by default. */
+export async function getMarketHours(accessToken: string, date?: string) {
   // New York's date, not UTC's: after 8pm Eastern the UTC date is already
   // tomorrow, which asked for the next session's hours.
-  const today = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/New_York",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
+  const today =
+    date ??
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
   const params = new URLSearchParams({ markets: "equity,option", date: today });
   const response = await fetch(`${SCHWAB_MARKET_BASE}/markets?${params}`, {
     headers: { Authorization: `Bearer ${accessToken}` },

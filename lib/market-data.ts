@@ -4,7 +4,8 @@
  */
 import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeSchwabOrders } from "@/lib/schwab-orders";
-import { closedTodayDayPnl, nyDate, syncRealizedGains } from "@/lib/realized-gains";
+import { closedTodayDayPnl, realizedByTicker, syncRealizedGains, type RealizedGainRow } from "@/lib/realized-gains";
+import { isWeekendDate, nyHour, sessionDate } from "@/lib/trading-day";
 import { cfg, getRiskConfig } from "@/lib/risk-config";
 import { assetClassOf } from "@/lib/risk-engine";
 import { checkDayPnl, correctBadMarks, filledToday } from "@/lib/mark-check";
@@ -242,29 +243,37 @@ async function capitalPnl(nav: number): Promise<{ totalPnl: number | null; capit
   }
 }
 
-/** Whether it is Saturday or Sunday in New York. */
-function isNyWeekend(at = new Date()) {
-  const day = new Date(`${nyDate(at)}T12:00:00Z`).getUTCDay();
-  return day === 0 || day === 6;
-}
+type DaySession = {
+  /** The session today's P&L belongs to has opened. */
+  started: boolean;
+  /** It is in its overnight part: 8pm the evening before, up to pre-market. */
+  overnight: boolean;
+};
 
 /**
- * True when no equity session has begun yet today in New York: a weekend, a
- * market holiday, or the hours before pre-market. Falls back to the weekend
- * check alone if Schwab's market hours are unavailable.
+ * Where today's session stands, with trading 23 hours a day.
+ *
+ * From 8pm the session is the next day's (see sessionDate), so a weekday
+ * evening and the small hours both count as started, in its overnight part.
+ * Not started: a weekend, a holiday (Schwab omits the equity block for a day
+ * it is shut), and Friday 8pm to Sunday 8pm. Without Schwab's hours, only the
+ * weekend is known to be closed and the clock decides the overnight part.
  */
-async function sessionNotStartedToday(token: string, at = new Date()): Promise<boolean> {
+async function daySession(token: string, at = new Date()): Promise<DaySession> {
+  const day = sessionDate(at);
+  if (isWeekendDate(day)) return { started: false, overnight: false };
   try {
-    const hours = await getMarketHours(token);
+    const hours = await getMarketHours(token, day);
     const eq = hours?.equity?.EQ ?? hours?.equity?.equity;
-    if (!eq) return true; // Schwab omits the equity block on days it is shut.
+    if (!eq) return { started: false, overnight: false };
     const starts = [eq.sessionHours?.preMarket?.[0]?.start, eq.sessionHours?.regularMarket?.[0]?.start]
       .filter((s): s is string => !!s)
       .map((s) => new Date(s).getTime());
-    if (!starts.length) return true;
-    return at.getTime() < Math.min(...starts);
+    if (!starts.length) return { started: false, overnight: false };
+    return { started: true, overnight: at.getTime() < Math.min(...starts) };
   } catch {
-    return isNyWeekend(at);
+    const h = nyHour(at);
+    return { started: true, overnight: h >= 20 || h < 4 };
   }
 }
 
@@ -318,10 +327,11 @@ async function loadPortfolioSummary(): Promise<PortfolioSummary | null> {
 
     // Until today's session opens there is no day P&L to show, and Schwab's
     // per-position figure is not reliable then: on Sunday Oct 11 it added up
-    // to +$3.6K while the NAV had not moved since Friday's close, and at 2am on
-    // Tuesday Oct 20 it read +$14.1K. Weekends, holidays and the overnight
-    // hours before pre-market all read zero.
-    const marketClosedToday = await sessionNotStartedToday(token);
+    // to +$3.6K while the NAV had not moved since Friday's close. Weekends and
+    // holidays read zero. The overnight session does count now that trading
+    // runs 23 hours, measured from the close just past; see daySession.
+    const session = await daySession(token);
+    const marketClosedToday = !session.started;
 
     const brokerPositions: LivePosition[] = rawPositions
       .filter((p) => {
@@ -405,7 +415,7 @@ async function loadPortfolioSummary(): Promise<PortfolioSummary | null> {
       .filter((p) => ["Equity", "Option"].includes(assetClassOf(p.assetType)))
       .map((p) => p.ticker);
     const quotes = quoteSymbols.length ? await getQuotes(token, quoteSymbols).catch(() => null) : null;
-    const marks = correctBadMarks(brokerPositions, quotes, !marketClosedToday);
+    const marks = correctBadMarks(brokerPositions, quotes, !marketClosedToday, session.overnight);
     const liquidationValue = brokerLiquidationValue - marks.gap;
 
     // The orders are the same 60s cached fetch as the account orders view.
@@ -413,13 +423,17 @@ async function loadPortfolioSummary(): Promise<PortfolioSummary | null> {
     if (rawOrders == null) console.error("[portfolio] orders unavailable; day P&L check skipped");
     const orders = normalizeSchwabOrders(rawOrders);
     // What filled today, by name, partial fills included; see filledToday.
-    const tradedToday = filledToday(orders, nyDate());
+    const tradedToday = filledToday(orders, sessionDate());
     // Schwab's day P&L checked against the quotes; see checkDayPnl. Without
     // the orders there is no telling what was bought today, so it is skipped.
+    // Overnight the unchecked figure can still be the day just ended, so
+    // without the check it reads zero, as the overnight hours used to.
     const dayChecked =
       rawOrders == null
-        ? marks.positions
-        : checkDayPnl(marks.positions, quotes, !marketClosedToday, tradedToday);
+        ? session.overnight
+          ? marks.positions.map((p) => ({ ...p, dayPnl: 0, dayPnlPct: 0 }))
+          : marks.positions
+        : checkDayPnl(marks.positions, quotes, !marketClosedToday, tradedToday, session.overnight);
 
     // Use liquidationValue (cash + securities) as denominator so weights
     // reflect true portfolio allocation including uninvested cash. Shorts
@@ -457,12 +471,18 @@ async function loadPortfolioSummary(): Promise<PortfolioSummary | null> {
     const grossMarketValue = positionsLongMV + shortMarketValue;
     const netMarketValue = positionsLongMV - shortMarketValue;
 
-    // Sum all realized gains stored in Supabase (from /api/schwab/realized-gains)
+    // Every recorded sale (see lib/realized-gains.ts), summed and by name.
+    // "*" rather than a column list, so a database without the multiplier
+    // column still reads; realizedByTicker treats it as 1.
     let realizedPnl = 0;
+    let realizedPositions: PortfolioSummary["realizedPositions"] = [];
     try {
       const admin = createAdminClient();
-      const { data } = await admin.from("realized_gains").select("gain_loss");
-      if (data) realizedPnl = data.reduce((s, r) => s + Number(r.gain_loss ?? 0), 0);
+      const { data } = await admin.from("realized_gains").select("*");
+      if (data) {
+        realizedPnl = data.reduce((s, r) => s + Number(r.gain_loss ?? 0), 0);
+        realizedPositions = realizedByTicker(data as RealizedGainRow[]);
+      }
     } catch {
       /* non-fatal — realized gains table may not exist yet */
     }
@@ -483,6 +503,7 @@ async function loadPortfolioSummary(): Promise<PortfolioSummary | null> {
       netMarketValue,
       unrealizedPnl,
       realizedPnl,
+      realizedPositions,
       totalPnl,
       capitalBase,
       dayPnl,
@@ -505,7 +526,7 @@ async function loadPortfolioSummary(): Promise<PortfolioSummary | null> {
  * account → one upstream Schwab fetch per revalidation window regardless of how
  * many people load the dashboard at once.
  */
-export const fetchPortfolioSummary = unstable_cache(loadPortfolioSummary, ["portfolio-summary-v1"], {
+export const fetchPortfolioSummary = unstable_cache(loadPortfolioSummary, ["portfolio-summary-v2"], {
   revalidate: 30,
   tags: ["schwab-portfolio"],
 });

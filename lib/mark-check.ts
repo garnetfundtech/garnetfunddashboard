@@ -18,7 +18,24 @@ import { assetClassOf } from "@/lib/risk-engine";
 import type { SchwabQuoteResponse } from "@/lib/schwab";
 import type { LivePosition } from "@/lib/types";
 import type { NormalizedOrderRow } from "@/lib/schwab-orders";
-import { nyDate } from "@/lib/realized-gains";
+import { sessionDate } from "@/lib/trading-day";
+
+/**
+ * The close a day's move is measured from.
+ *
+ * In the overnight session (8pm to pre-market) the day already belongs to
+ * the next session, so its move runs from the regular session that just
+ * closed, which Schwab reports as regularMarketLastPrice. Its quote
+ * closePrice is the close before that until the quote rolls over, which is
+ * how a 9pm screen came to show the whole of the day just ended as today's
+ * move. From pre-market on, closePrice is the prior close.
+ */
+export function referenceClose(q: SchwabQuoteResponse | undefined, overnight: boolean): number | null {
+  const regular = q?.regular?.regularMarketLastPrice;
+  if (overnight && typeof regular === "number" && regular > 0) return regular;
+  const close = q?.quote?.closePrice;
+  return typeof close === "number" && close > 0 ? close : null;
+}
 
 /** How far the broker's implied price may sit from the nearest quote price. */
 const MAX_MARK_GAP_PCT = 2;
@@ -33,6 +50,7 @@ export function correctBadMarks(
   positions: LivePosition[],
   quotes: Record<string, SchwabQuoteResponse> | null,
   sessionStarted: boolean,
+  overnight = false,
 ): MarkCorrection {
   if (!quotes) return { positions, gap: 0 };
   let gap = 0;
@@ -41,12 +59,12 @@ export function correctBadMarks(
     if (assetClassOf(p.assetType) !== "Equity" || p.quantity === 0) return p;
     const q = quotes[p.ticker]?.quote;
     const live = [q?.lastPrice, q?.mark].find((v): v is number => typeof v === "number" && v > 0);
-    const close = typeof q?.closePrice === "number" && q.closePrice > 0 ? q.closePrice : null;
+    const close = referenceClose(quotes[p.ticker], overnight);
     if (live == null) return p;
 
     // Generous on purpose: the broker's price has to match none of the
     // quote's prices, so after-hours drift alone never trips it.
-    const candidates = [live, q?.mark, close].filter((v): v is number => typeof v === "number" && v > 0);
+    const candidates = [live, q?.mark, close, q?.closePrice].filter((v): v is number => typeof v === "number" && v > 0);
     const near = candidates.some((c) => Math.abs(p.currentPrice - c) / c <= MAX_MARK_GAP_PCT / 100);
     if (near) return p;
 
@@ -96,14 +114,22 @@ const DAY_PNL_TOLERANCE_USD = 25;
  * option written keeps the broker's figure, as before. Stocks, funds and
  * options are checked; bonds are quoted per 100 of par and not reliably
  * quoted at all.
+ *
+ * In the overnight session the move runs from the close just past (see
+ * referenceClose). Anything the quote cannot check reads zero then: bonds and
+ * the like do not trade overnight, so the new day has no move for them yet,
+ * and the broker's figure at that hour can still be the day just ended.
  */
 export function checkDayPnl(
   positions: LivePosition[],
   quotes: Record<string, SchwabQuoteResponse> | null,
   sessionStarted: boolean,
   tradedToday: ReadonlyMap<string, TodayFills>,
+  overnight = false,
 ): LivePosition[] {
   if (!quotes || !sessionStarted) return positions;
+  const flat = (p: LivePosition): LivePosition =>
+    overnight && p.dayPnl !== 0 ? { ...p, dayPnl: 0, dayPnlPct: 0 } : p;
 
   return positions.map((p) => {
     if (p.quantity === 0) return p;
@@ -116,12 +142,12 @@ export function checkDayPnl(
     if (fills && heldSinceClose < 0) return p;
 
     const cls = assetClassOf(p.assetType);
-    if (cls !== "Equity" && cls !== "Option") return p;
+    if (cls !== "Equity" && cls !== "Option") return flat(p);
     const multiplier = cls === "Option" ? (p.optionMultiplier ?? 100) : 1;
     const q = quotes[p.ticker]?.quote;
-    const close = typeof q?.closePrice === "number" && q.closePrice > 0 ? q.closePrice : null;
+    const close = referenceClose(quotes[p.ticker], overnight);
     const lives = [q?.lastPrice, q?.mark].filter((v): v is number => typeof v === "number" && v > 0);
-    if (close == null || !lives.length) return p;
+    if (close == null || !lives.length) return flat(p);
 
     // p.quantity is already signed, so a short gains as the price falls.
     const expected = lives.map(
@@ -153,7 +179,8 @@ export type TodayFills = {
 const LONG_INSTRUCTIONS = new Set(["BUY", "SELL", "BUY_TO_OPEN", "SELL_TO_CLOSE"]);
 
 /**
- * What filled on `today` (a New York date), by symbol, for checkDayPnl.
+ * What filled in the session `today` (see sessionDate), by symbol, for
+ * checkDayPnl. A fill in the overnight session counts toward the next day.
  *
  * Only a fill counts. On Nov 10 2026 any order dated today did, so stops
  * placed or replaced on CPNG, LNG and ABVX exempted all three, and Schwab's
@@ -168,7 +195,7 @@ export function filledToday(orders: NormalizedOrderRow[], today: string): Map<st
     const legs = o.executions?.length
       ? o.executions
       : [{ time: o.lastFillTime ?? o.timestamp, quantity: o.filledQuantity, price: o.fillPrice }];
-    const todays = legs.filter((l) => !!l.time && nyDate(l.time) === today);
+    const todays = legs.filter((l) => !!l.time && sessionDate(l.time) === today);
     if (!todays.length) continue;
 
     const key = o.ticker.toUpperCase();

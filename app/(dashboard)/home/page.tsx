@@ -1,4 +1,5 @@
 import { HoldingsTable } from "@/components/dashboard/holdings-table";
+import { RealizedGainsTable } from "@/components/dashboard/realized-gains-table";
 import { PageHeader } from "@/components/dashboard/page-header";
 import { KpiStrip } from "@/components/dashboard/kpi-strip";
 import { RiskPanel } from "@/components/dashboard/risk-panel";
@@ -72,6 +73,14 @@ export default async function HomePage() {
         <HoldingsTable livePositions={enrichedPositions} purchaseDates={purchaseDates} />
         <SectorExposure positions={enrichedPositions} portfolioValue={portfolio?.liquidationValue ?? null} />
       </div>
+
+      {/* Row 4: what sold positions made, so a winner sold off stays on the page */}
+      {portfolio && (
+        <RealizedGainsTable
+          realized={portfolio.realizedPositions ?? []}
+          heldTickers={enrichedPositions.map((p) => p.ticker)}
+        />
+      )}
     </div>
   );
 }
