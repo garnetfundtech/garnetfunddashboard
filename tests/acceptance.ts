@@ -3,7 +3,9 @@
  * Every assertion below is a sentence from Cooper's acceptance checklist.
  */
 import { getRiskConfig } from "@/lib/risk-config";
-import { checkDayPnl, correctBadMarks, filledToday } from "@/lib/mark-check";
+import { checkDayPnl, correctBadMarks, filledToday, referenceClose } from "@/lib/mark-check";
+import { isWeekendDate, sessionDate } from "@/lib/trading-day";
+import { realizedByTicker } from "@/lib/realized-gains";
 import { normalizeSchwabOrders } from "@/lib/schwab-orders";
 import type { TodayFills } from "@/lib/mark-check";
 import type { LivePosition } from "@/lib/types";
@@ -377,6 +379,59 @@ section("Day P&L — broker figure against the quote's move");
   check("a fill today is a trade", filled.has("HOOD"), true);
   check("a partial fill today on an order entered earlier is a trade", filled.has("SPY"), true);
   check("yesterday's fill is not today's trade", filled.has("CLOA"), false);
+}
+
+section("23-hour trading — the overnight session counts toward the next day");
+{
+  check("4pm Tuesday is Tuesday's session", sessionDate("2026-12-08T21:00:00Z"), "2026-12-08");
+  check("7:59pm Tuesday is still Tuesday's", sessionDate("2026-12-09T00:59:00Z"), "2026-12-08");
+  check("8pm Tuesday is Wednesday's", sessionDate("2026-12-09T01:00:00Z"), "2026-12-09");
+  check("2am Wednesday is Wednesday's", sessionDate("2026-12-09T07:00:00Z"), "2026-12-09");
+  check("Friday 9pm rolls onto Saturday, which has no session", isWeekendDate(sessionDate("2026-12-12T02:00:00Z")), true);
+  check("Sunday 9pm is Monday's", sessionDate("2026-12-14T02:00:00Z"), "2026-12-14");
+  check("the summer clock is New York's too", sessionDate("2026-07-08T00:30:00Z"), "2026-07-08");
+
+  // Dec 9 evening: CPNG closed at 17.50; the quote's closePrice was still
+  // Dec 8's 17.48, and the screen showed the day just ended as today's move.
+  const stale = { quote: { lastPrice: 17.45, mark: 17.45, closePrice: 17.48 }, regular: { regularMarketLastPrice: 17.5 } };
+  check("overnight, the move runs from the close just past", referenceClose(stale, true), 17.5);
+  check("from pre-market on, from the quote's prior close", referenceClose(stale, false), 17.48);
+  check("without the regular block, the quote's close", referenceClose({ quote: { closePrice: 17.48 } }, true), 17.48);
+
+  const cpng: LivePosition = {
+    ticker: "CPNG", name: "Coupang", assetType: "EQUITY", quantity: 200, avgCost: 14.3,
+    currentPrice: 17.45, marketValue: 3490, unrealizedPnl: 630, unrealizedPnlPct: 22, dayPnl: 300, dayPnlPct: 9,
+    weight: 0, side: "long",
+  };
+  const none = new Map<string, TodayFills>();
+  const night = checkDayPnl([cpng], { CPNG: stale }, true, none, true)[0];
+  check("overnight, CPNG's day is 200 × (17.45 − 17.50)", Number(night.dayPnl.toFixed(2)), -10);
+  check("the same quote in the day session reads from 17.48", Number(checkDayPnl([cpng], { CPNG: stale }, true, none, false)[0].dayPnl.toFixed(2)), -6);
+  const bond: LivePosition = { ...cpng, ticker: "912828XX", assetType: "FIXED_INCOME", dayPnl: -120 };
+  check("overnight, a bond has no move yet", checkDayPnl([bond], {}, true, none, true)[0].dayPnl, 0);
+  check("in the day session a bond keeps the broker's figure", checkDayPnl([bond], {}, true, none, false)[0].dayPnl, -120);
+
+  const leg = [{ instruction: "BUY", quantity: 5, instrument: { symbol: "HOOD", assetType: "EQUITY" } }];
+  const orders = normalizeSchwabOrders([
+    { orderId: 7, status: "FILLED", enteredTime: "2026-12-09T02:30:00+0000", closeTime: "2026-12-09T02:30:01+0000", filledQuantity: 5, orderLegCollection: leg },
+  ]);
+  check("a 9:30pm buy is a trade in the next day's session", filledToday(orders, "2026-12-09").has("HOOD"), true);
+  check("and not in the calendar day it was placed", filledToday(orders, "2026-12-08").has("HOOD"), false);
+}
+
+section("Realized P&L — sales rolled up by name");
+{
+  const rows = realizedByTicker([
+    { ticker: "ABVX", shares_sold: 50, fill_price: 90, cost_basis: 30, multiplier: 1, gain_loss: 3000, filled_at: "2026-11-20T15:00:00Z" },
+    { ticker: "ABVX", shares_sold: 50, fill_price: 110, cost_basis: 30, multiplier: 1, gain_loss: 4000, filled_at: "2026-12-01T15:00:00Z" },
+    { ticker: "912828XX", shares_sold: 10, fill_price: 99, cost_basis: 100, multiplier: 10, gain_loss: null, filled_at: "2026-11-25T15:00:00Z" },
+  ]);
+  check("one row per name, biggest gain first", rows.map((r) => r.ticker), ["ABVX", "912828XX"]);
+  check("a name sold in pieces sums its gains", rows[0].realizedPnl, 7000);
+  check("its sale price is averaged over the units sold", rows[0].avgSalePrice, 100);
+  check("return is on the cost of what was sold", Number(rows[0].realizedPnlPct.toFixed(2)), 233.33);
+  check("the last sale date is kept", rows[0].lastSoldAt, "2026-12-01T15:00:00Z");
+  check("a bond's loss is in dollars, not quoted points", rows[1].realizedPnl, -100);
 }
 
 console.log(`\n${"═".repeat(64)}\n  GRAND TOTAL: ${pass} passed, ${fail} failed\n${"═".repeat(64)}`);

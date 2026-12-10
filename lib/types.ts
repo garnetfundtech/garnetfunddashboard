@@ -110,6 +110,24 @@ export type LivePosition = {
   brokerDayPnl?: number;
 };
 
+/** What the fund made or lost selling one name, every recorded sale summed. */
+export type RealizedPosition = {
+  ticker: string;
+  sharesSold: number;
+  /** Dollars received for the units sold. */
+  proceeds: number;
+  /** Dollars those units cost. */
+  costBasis: number;
+  realizedPnl: number;
+  realizedPnlPct: number;
+  /** Average sale price and cost per unit, in the instrument's quoted price. */
+  avgSalePrice: number;
+  avgCost: number;
+  /** Number of filled sell orders behind the row. */
+  sales: number;
+  lastSoldAt: string;
+};
+
 export type PortfolioSummary = {
   liquidationValue: number;
   cashAvailable: number;
@@ -122,6 +140,8 @@ export type PortfolioSummary = {
   netMarketValue: number;
   unrealizedPnl: number;
   realizedPnl: number;
+  /** Realized P&L by name, from every recorded sale; biggest gain first. */
+  realizedPositions: RealizedPosition[];
   /** NAV less the capital contributed (Risk Admin setting): the fund's actual
    *  gain or loss, income and fees included. null when it is not configured. */
   totalPnl: number | null;
